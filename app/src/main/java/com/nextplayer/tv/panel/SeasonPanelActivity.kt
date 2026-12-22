@@ -42,10 +42,10 @@ class SeasonPanelActivity : ComponentActivity() {
 
     fun launchEpisode(episode: EpisodeItem, source: StreamSource) {
         val playerIntent = Intent().apply {
-            setClassName("com.nextplayer.tv", "com.nextplayer.tv.ui.PlayerActivity")
-            putExtra("com.streamnext.tv.EXTRA_STREAM_URL", source.url)
-            putExtra("com.streamnext.tv.EXTRA_STREAM_TITLE", "${request.title} S${episode.season}E${episode.episode}")
-            source.subtitleUrl?.let { putExtra("com.streamnext.tv.EXTRA_SUBTITLE_URL", it) }
+            setClassName("com.nextplayer.tv", "com.nextplayer.tv.player.PlayerActivity")
+            putExtra("com.streamnext.tv.player.EXTRA_STREAM_URL", source.url)
+            putExtra("com.streamnext.tv.player.EXTRA_STREAM_TITLE", "${request.title} S${episode.season}E${episode.episode}")
+            source.subtitleUrl?.let { putExtra("com.streamnext.tv.playef.EXTRA_SUBTITLE_URL", it) }
         }
         startActivity(playerIntent)
     }
