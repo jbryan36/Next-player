@@ -1,5 +1,7 @@
 package com.nextplayer.tv.data
 
+import com.nextplayer.tv.core.AddonEndpoint
+import com.nextplayer.tv.core.AddonRegistry
 import com.nextplayer.tv.panel.EpisodeItem
 import com.nextplayer.tv.panel.SeasonPanelRepository
 import com.nextplayer.tv.panel.SeasonPanelRequest
@@ -16,11 +18,14 @@ class TmdbCinemetaPanelRepository(
     private val cinemetaBaseUrl: String = "https://v3-cinemeta.strem.io",
     private val tmdbBaseUrl: String = "https://api.themoviedb.org/3",
     private val tmdbImageBaseUrl: String = "https://image.tmdb.org/t/p/w500",
-    private val language: String = "es-MX"
+    private val language: String = "es-MX",
+    private val addonRegistry: AddonRegistry? = null,
+    private val streamClient: AddonStreamClient = AddonStreamClient()
 ) : SeasonPanelRepository {
 
     private data class SeriesMeta(
         val tmdbId: Int?,
+        val isSeries: Boolean,
         val seasonsFromCinemeta: Map<Int, List<EpisodeItem>>
     )
 
@@ -29,6 +34,7 @@ class TmdbCinemetaPanelRepository(
     override suspend fun loadSeasons(request: SeasonPanelRequest): List<Int> =
         withContext(Dispatchers.IO) {
             val meta = resolveSeriesMeta(request)
+            if (!meta.isSeries) return@withContext emptyList()
             if (meta.tmdbId != null && tmdbApiKey.isNotBlank()) {
                 val tmdbSeasons = fetchTmdbSeasonNumbers(meta.tmdbId)
                 if (tmdbSeasons.isNotEmpty()) return@withContext tmdbSeasons
@@ -44,6 +50,7 @@ class TmdbCinemetaPanelRepository(
         season: Int
     ): List<EpisodeItem> = withContext(Dispatchers.IO) {
         val meta = resolveSeriesMeta(request)
+        if (!meta.isSeries) return@withContext emptyList()
         if (meta.tmdbId != null && tmdbApiKey.isNotBlank()) {
             val tmdbEpisodes = fetchTmdbEpisodes(meta.tmdbId, season)
             if (tmdbEpisodes.isNotEmpty()) return@withContext tmdbEpisodes
@@ -55,24 +62,81 @@ class TmdbCinemetaPanelRepository(
     override suspend fun loadStreams(
         request: SeasonPanelRequest,
         episode: EpisodeItem
-    ): List<StreamSource> = emptyList()
+    ): List<StreamSource> = withContext(Dispatchers.IO) {
+        val parsed = parseAddonRouting(request.mediaId)
+        val addon = parsed.endpoint ?: addonRegistry?.getPrimaryAddon() ?: return@withContext emptyList()
+        val cleanMediaId = parsed.cleanMediaId
+        val meta = runCatching { resolveSeriesMeta(request.copy(mediaId = cleanMediaId)) }.getOrNull()
+
+        val imdbId = request.imdbId?.takeIf { it.startsWith("tt") }
+            ?: cleanMediaId.takeIf { it.startsWith("tt") }
+        val isSeries = meta?.isSeries ?: (episode.season > 0)
+
+        streamClient.fetchStreams(
+            addon = addon,
+            mediaId = cleanMediaId,
+            imdbId = imdbId,
+            isSeries = isSeries,
+            season = if (isSeries) episode.season else null,
+            episode = if (isSeries) episode.episode else null
+        )
+    }
+
+    private data class AddonRouting(
+        val cleanMediaId: String,
+        val endpoint: AddonEndpoint?
+    )
+
+    private fun parseAddonRouting(rawMediaId: String): AddonRouting {
+        val parts = rawMediaId.split("|")
+        val cleanId = parts.firstOrNull().orEmpty()
+        var addonId: String? = null
+        var addonUrl: String? = null
+
+        for (part in parts.drop(1)) {
+            when {
+                part.startsWith("addon=") -> addonId = part.removePrefix("addon=")
+                part.startsWith("url=") -> addonUrl = part.removePrefix("url=")
+            }
+        }
+
+        val fromRegistry = addonId?.let { id ->
+            addonRegistry?.getAllAddons()?.firstOrNull { it.id == id }
+        }
+        val endpoint = when {
+            !addonUrl.isNullOrBlank() -> AddonEndpoint(
+                id = addonId ?: fromRegistry?.id ?: "custom",
+                name = fromRegistry?.name ?: (addonId ?: "Addon"),
+                baseUrl = addonUrl
+            )
+            else -> fromRegistry
+        }
+        return AddonRouting(cleanMediaId = cleanId, endpoint = endpoint)
+    }
 
     private fun resolveSeriesMeta(request: SeasonPanelRequest): SeriesMeta {
-        val key = request.imdbId?.takeIf { it.isNotBlank() } ?: request.mediaId
+        val cleanId = parseAddonRouting(request.mediaId).cleanMediaId
+        val key = request.imdbId?.takeIf { it.isNotBlank() } ?: cleanId
         cache[key]?.let { return it }
 
         val cinemetaJson = fetchJsonOrNull("$cinemetaBaseUrl/meta/series/$key.json")
         val metaObj = cinemetaJson?.optJSONObject("meta")
         val cinemetaSeasons = parseCinemetaEpisodes(metaObj?.optJSONArray("videos"))
+        val isSeries = cinemetaSeasons.isNotEmpty() ||
+            metaObj?.optString("type") == "series" ||
+            request.seasonNumber > 0
 
         val tmdbId = when {
-            request.mediaId.startsWith("tmdb:") -> request.mediaId.removePrefix("tmdb:").toIntOrNull()
+            cleanId.startsWith("tmdb:") -> cleanId.removePrefix("tmdb:").toIntOrNull()
             tmdbApiKey.isNotBlank() && key.startsWith("tt") -> findTmdbIdByImdb(key)
             else -> null
         }
 
-        return SeriesMeta(tmdbId = tmdbId, seasonsFromCinemeta = cinemetaSeasons)
-            .also { cache[key] = it }
+        return SeriesMeta(
+            tmdbId = tmdbId,
+            isSeries = isSeries,
+            seasonsFromCinemeta = cinemetaSeasons
+        ).also { cache[key] = it }
     }
 
     private fun findTmdbIdByImdb(imdbId: String): Int? {
